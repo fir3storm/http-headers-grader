@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "http-headers-grader"
+version = "0.1.0"
+description = "Grade HTTP response headers from the command line."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "OpenAI Codex" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+http-headers-grader = "http_headers_grader.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = [
+  ".venv",
+  ".tmp",
+  ".piptmp2",
+  ".piptmp3",
+  ".piptmp4",
+  ".piptmp5",
+  ".pipfixed",
+  ".pipfixed2",
+  ".pipprobe",
+  ".pipprobe2",
+  ".pipuser",
+  "pytest-cache-files-*",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
