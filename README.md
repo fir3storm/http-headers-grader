@@ -94,3 +94,7 @@ Exit codes:
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+---
+
+Powered by **Abhirup Guha**.
