@@ -1,5 +1,9 @@
 # http-headers-grader
 
+<p align="center">
+  <img src="assets/logo.svg" alt="HTTP Headers Grader logo - Made by Abhirup Guha" width="720">
+</p>
+
 [![CI](https://github.com/fir3storm/http-headers-grader/actions/workflows/ci.yml/badge.svg)](https://github.com/fir3storm/http-headers-grader/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -22,6 +26,34 @@ Implementation notes:
 
 ```bash
 pip install -e ".[dev]"
+```
+
+## Local Checks
+
+Pytest is configured for the `src` layout, so tests can run from a fresh checkout without an
+editable install once pytest is available:
+
+```bash
+python -m pytest
+```
+
+Run lint and formatting checks locally with Ruff:
+
+```bash
+python -m ruff check .
+python -m ruff format --check .
+```
+
+On Windows PowerShell, run tests plus both Ruff checks with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
+```
+
+To remove ignored generated artifacts without deleting a local virtual environment:
+
+```powershell
+Remove-Item -Recurse -Force .ruff_cache, .tmp, .piptmp*, .pipfixed*, .pipprobe*, pytest-cache-files-* -ErrorAction SilentlyContinue
 ```
 
 ## Usage

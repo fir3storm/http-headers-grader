@@ -75,6 +75,18 @@ def test_hsts_malformed_max_age_scores_zero() -> None:
     assert "invalid max-age" in detail.note
 
 
+@pytest.mark.parametrize("max_age", ["0", "-1"])
+def test_hsts_non_positive_max_age_scores_zero_without_bonus(max_age: str) -> None:
+    detail = detail_map([("Strict-Transport-Security", f"max-age={max_age}; preload")])[
+        "Strict-Transport-Security"
+    ]
+
+    assert detail.status == "PRESENT"
+    assert detail.points == 0
+    assert detail.bonus_points == 0
+    assert "non-positive max-age" in detail.note
+
+
 def test_csp_full_points_without_unsafe_directives() -> None:
     detail = detail_map(
         [("Content-Security-Policy", "default-src 'self'; script-src 'self' cdn.example")]
@@ -100,6 +112,20 @@ def test_csp_deductions_apply_for_unsafe_directives(policy: str, expected_points
     assert detail.points == expected_points
 
 
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "default-src *; script-src 'self'",
+        "default-src 'self'; script-src *",
+    ],
+)
+def test_csp_deducts_for_wildcard_default_or_script_sources(policy: str) -> None:
+    detail = detail_map([("Content-Security-Policy", policy)])["Content-Security-Policy"]
+
+    assert detail.points == 15
+    assert "Wildcard source" in detail.note
+
+
 def test_csp_malformed_directives_score_zero() -> None:
     detail = detail_map([("Content-Security-Policy", "'self' https:")])["Content-Security-Policy"]
 
@@ -108,9 +134,18 @@ def test_csp_malformed_directives_score_zero() -> None:
     assert "parse" in detail.note
 
 
-def test_frame_protection_accepts_x_frame_options() -> None:
-    detail = detail_map([("X-Frame-Options", "DENY")])["Frame Protection"]
+@pytest.mark.parametrize("value", ["DENY", "SAMEORIGIN"])
+def test_frame_protection_accepts_x_frame_options(value: str) -> None:
+    detail = detail_map([("X-Frame-Options", value)])["Frame Protection"]
     assert detail.points == 10
+
+
+@pytest.mark.parametrize("value", ["ALLOW-FROM https://example.com", "", "ALLOWALL"])
+def test_frame_protection_rejects_unusable_x_frame_options(value: str) -> None:
+    detail = detail_map([("X-Frame-Options", value)])["Frame Protection"]
+
+    assert detail.status == "PRESENT"
+    assert detail.points == 0
 
 
 def test_frame_protection_accepts_csp_frame_ancestors() -> None:
@@ -196,6 +231,34 @@ def test_cross_origin_headers_score_when_present() -> None:
     assert details["Cross-Origin-Resource-Policy"].points == 5
 
 
+def test_cross_origin_headers_accept_known_protective_values() -> None:
+    details = detail_map(
+        [
+            ("Cross-Origin-Opener-Policy", "same-origin-allow-popups"),
+            ("Cross-Origin-Embedder-Policy", "credentialless"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ]
+    )
+
+    assert details["Cross-Origin-Opener-Policy"].points == 5
+    assert details["Cross-Origin-Embedder-Policy"].points == 5
+    assert details["Cross-Origin-Resource-Policy"].points == 5
+
+
+def test_cross_origin_headers_reject_non_protective_values() -> None:
+    details = detail_map(
+        [
+            ("Cross-Origin-Opener-Policy", "unsafe-none"),
+            ("Cross-Origin-Embedder-Policy", "unsafe-none"),
+            ("Cross-Origin-Resource-Policy", "cross-origin"),
+        ]
+    )
+
+    assert details["Cross-Origin-Opener-Policy"].points == 0
+    assert details["Cross-Origin-Embedder-Policy"].points == 0
+    assert details["Cross-Origin-Resource-Policy"].points == 0
+
+
 def test_cookie_flags_missing_when_no_cookies_are_set() -> None:
     detail = detail_map([])["Set-Cookie Flags"]
     assert detail.status == "MISSING"
@@ -225,3 +288,12 @@ def test_cookie_flag_matching_is_case_insensitive() -> None:
     ]
 
     assert detail.points == 5
+
+
+def test_cookie_flag_matching_requires_standalone_attributes() -> None:
+    detail = detail_map(
+        [("Set-Cookie", "session=securevaluehttponly; Secure=true; HttpOnly=true; SameSite")]
+    )["Set-Cookie Flags"]
+
+    assert detail.points == 0
+    assert "0/3" in detail.note

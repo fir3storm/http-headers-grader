@@ -13,6 +13,15 @@ FULL_REFERRER_POLICIES = {
 }
 HALF_REFERRER_POLICIES = {"origin", "origin-when-cross-origin"}
 PERMISSIONS_FEATURES = {"geolocation", "camera", "microphone"}
+CSP_BROAD_SOURCE_DIRECTIVES = ("default-src", "script-src")
+PROTECTIVE_COOP_POLICIES = {
+    "same-origin",
+    "same-origin-allow-popups",
+    "noopener-allow-popups",
+}
+PROTECTIVE_COEP_POLICIES = {"require-corp", "credentialless"}
+PROTECTIVE_CORP_POLICIES = {"same-origin", "same-site"}
+RECOGNIZED_CORP_POLICIES = PROTECTIVE_CORP_POLICIES | {"cross-origin"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,14 +52,26 @@ def grade_headers(header_items: Iterable[tuple[str, str]]) -> list[HeaderGrade]:
         _grade_x_content_type_options(normalized),
         _grade_referrer_policy(normalized),
         _grade_permissions_policy(normalized),
-        _grade_simple_presence(
-            normalized, "cross-origin-opener-policy", "Cross-Origin-Opener-Policy"
+        _grade_policy_value(
+            normalized,
+            "cross-origin-opener-policy",
+            "Cross-Origin-Opener-Policy",
+            PROTECTIVE_COOP_POLICIES,
+            PROTECTIVE_COOP_POLICIES | {"unsafe-none"},
         ),
-        _grade_simple_presence(
-            normalized, "cross-origin-embedder-policy", "Cross-Origin-Embedder-Policy"
+        _grade_policy_value(
+            normalized,
+            "cross-origin-embedder-policy",
+            "Cross-Origin-Embedder-Policy",
+            PROTECTIVE_COEP_POLICIES,
+            PROTECTIVE_COEP_POLICIES | {"unsafe-none"},
         ),
-        _grade_simple_presence(
-            normalized, "cross-origin-resource-policy", "Cross-Origin-Resource-Policy"
+        _grade_policy_value(
+            normalized,
+            "cross-origin-resource-policy",
+            "Cross-Origin-Resource-Policy",
+            PROTECTIVE_CORP_POLICIES,
+            RECOGNIZED_CORP_POLICIES,
         ),
         _grade_cookie_flags(normalized),
     ]
@@ -88,6 +109,15 @@ def _grade_hsts(headers: dict[str, list[str]]) -> HeaderGrade:
             "Strict-Transport-Security", "PRESENT", 0, 20, "Policy has an invalid max-age value."
         )
 
+    if max_age_value <= 0:
+        return HeaderGrade(
+            "Strict-Transport-Security",
+            "PRESENT",
+            0,
+            20,
+            "Policy has a non-positive max-age value.",
+        )
+
     bonus = 5.0 if "preload" in directives and max_age_value >= 15_768_000 else 0.0
     note = "Valid HSTS policy."
     if bonus:
@@ -123,6 +153,9 @@ def _grade_csp(headers: dict[str, list[str]], parsed: dict[str, list[str]] | Non
     if "unsafe-eval" in policy_tokens or "'unsafe-eval'" in policy_tokens:
         points -= 5
         notes.append("unsafe-eval detected")
+    if any("*" in parsed.get(directive, []) for directive in CSP_BROAD_SOURCE_DIRECTIVES):
+        points -= 10
+        notes.append("wildcard source detected")
 
     note = "Policy present without unsafe script directives."
     if notes:
@@ -134,7 +167,7 @@ def _grade_frame_protection(
     headers: dict[str, list[str]], parsed_csp: dict[str, list[str]] | None
 ) -> HeaderGrade:
     xfo = _first_value(headers, "x-frame-options")
-    if xfo:
+    if xfo and xfo.lower() in {"deny", "sameorigin"}:
         return HeaderGrade(
             "Frame Protection", "PRESENT", 10, 10, f"X-Frame-Options is set to {xfo!r}."
         )
@@ -227,6 +260,27 @@ def _grade_simple_presence(
     return HeaderGrade(label, "PRESENT", 5, 5, f"Header is set to {value!r}.")
 
 
+def _grade_policy_value(
+    headers: dict[str, list[str]],
+    header_name: str,
+    label: str,
+    protective_values: set[str],
+    recognized_values: set[str],
+) -> HeaderGrade:
+    value = _first_value(headers, header_name)
+    if value is None:
+        return HeaderGrade(label, "MISSING", 0, 5, "Header is missing.")
+    if not value:
+        return HeaderGrade(label, "PRESENT", 0, 5, "Header is empty.")
+
+    policy = value.split(";", 1)[0].strip().lower()
+    if policy in protective_values:
+        return HeaderGrade(label, "PRESENT", 5, 5, f"Policy {policy!r} is protective.")
+    if policy in recognized_values:
+        return HeaderGrade(label, "PRESENT", 0, 5, f"Policy {policy!r} is not protective.")
+    return HeaderGrade(label, "PRESENT", 0, 5, f"Policy {policy!r} is unrecognized.")
+
+
 def _grade_cookie_flags(headers: dict[str, list[str]]) -> HeaderGrade:
     values = headers.get("set-cookie")
     if not values:
@@ -235,17 +289,33 @@ def _grade_cookie_flags(headers: dict[str, list[str]]) -> HeaderGrade:
     total_flags = len(values) * 3
     present_flags = 0
     for cookie in values:
-        lowered = cookie.lower()
-        if "secure" in lowered:
+        attributes = _parse_set_cookie_attributes(cookie)
+        if attributes.get("secure") is None and "secure" in attributes:
             present_flags += 1
-        if "httponly" in lowered:
+        if attributes.get("httponly") is None and "httponly" in attributes:
             present_flags += 1
-        if "samesite=" in lowered:
+        samesite = attributes.get("samesite")
+        if samesite is not None and samesite:
             present_flags += 1
 
     points = round((present_flags / total_flags) * 5, 2)
     note = f"Cookie flags present for {present_flags}/{total_flags} expected attributes."
     return HeaderGrade("Set-Cookie Flags", "PRESENT", points, 5, note)
+
+
+def _parse_set_cookie_attributes(cookie: str) -> dict[str, str | None]:
+    attributes: dict[str, str | None] = {}
+    parts = cookie.split(";")
+    for raw_attribute in parts[1:]:
+        attribute = raw_attribute.strip()
+        if not attribute:
+            continue
+        if "=" not in attribute:
+            attributes[attribute.lower()] = None
+            continue
+        key, value = attribute.split("=", 1)
+        attributes[key.strip().lower()] = value.strip()
+    return attributes
 
 
 def _parse_csp(value: str | None) -> dict[str, list[str]] | None:

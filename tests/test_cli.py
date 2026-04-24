@@ -115,6 +115,15 @@ def test_main_returns_two_on_fatal_fetch_error(
     assert "network down" in stderr
 
 
+def test_main_returns_two_for_scheme_less_urls(capsys: pytest.CaptureFixture[str]) -> None:
+    exit_code = cli.main(["example.com"])
+
+    stderr = capsys.readouterr().err
+    assert exit_code == 2
+    assert "example.com" in stderr
+    assert "http:// or https://" in stderr
+
+
 def test_main_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["--version"])
