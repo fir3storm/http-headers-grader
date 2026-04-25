@@ -9,6 +9,22 @@ import pytest
 from http_headers_grader import fetcher
 
 
+class FakeOpener:
+    def __init__(self, responses: Iterator[object]) -> None:
+        self._responses = responses
+        self.handlers: tuple[object, ...] = ()
+        self.requests: list[object] = []
+        self.timeouts: list[float] = []
+
+    def open(self, request, timeout: float):
+        self.requests.append(request)
+        self.timeouts.append(timeout)
+        response = next(self._responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
 class FakeResponse:
     def __init__(self, *, url: str, status: int, headers: list[tuple[str, str]]) -> None:
         self._url = url
@@ -36,28 +52,39 @@ def redirect_error(url: str, location: str, status: int = 302) -> HTTPError:
     return HTTPError(url, status, "redirect", headers, None)
 
 
+def install_fake_opener(monkeypatch: pytest.MonkeyPatch, responses: list[object]) -> FakeOpener:
+    opener = FakeOpener(iter(responses))
+
+    def fake_build_opener(*handlers):
+        opener.handlers = handlers
+        return opener
+
+    monkeypatch.setattr(fetcher.urllib.request, "build_opener", fake_build_opener)
+    return opener
+
+
 def test_fetch_url_uses_get_timeout_and_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, object] = {}
-
-    def fake_urlopen(request, timeout: float):
-        captured["method"] = request.get_method()
-        captured["user_agent"] = request.get_header("User-agent")
-        captured["timeout"] = timeout
-        return FakeResponse(
-            url="https://example.com",
-            status=200,
-            headers=[
-                ("Content-Security-Policy", "default-src 'self'"),
-                ("Set-Cookie", "a=1; Secure"),
-                ("Set-Cookie", "b=2; HttpOnly"),
-            ],
-        )
-
-    monkeypatch.setattr(fetcher.urllib.request, "urlopen", fake_urlopen)
+    opener = install_fake_opener(
+        monkeypatch,
+        [
+            FakeResponse(
+                url="https://example.com",
+                status=200,
+                headers=[
+                    ("Content-Security-Policy", "default-src 'self'"),
+                    ("Set-Cookie", "a=1; Secure"),
+                    ("Set-Cookie", "b=2; HttpOnly"),
+                ],
+            )
+        ],
+    )
 
     result = fetcher.fetch_url("https://example.com", timeout=3.5, user_agent="custom-agent/1.0")
 
-    assert captured == {"method": "GET", "user_agent": "custom-agent/1.0", "timeout": 3.5}
+    request = opener.requests[0]
+    assert request.get_method() == "GET"
+    assert request.get_header("User-agent") == "custom-agent/1.0"
+    assert opener.timeouts == [3.5]
     assert result.url == "https://example.com"
     assert result.final_url == "https://example.com"
     assert result.status_code == 200
@@ -65,8 +92,81 @@ def test_fetch_url_uses_get_timeout_and_user_agent(monkeypatch: pytest.MonkeyPat
     assert result.headers.count(("Set-Cookie", "b=2; HttpOnly")) == 1
 
 
+def test_fetch_url_uses_local_no_redirect_opener(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_install_opener(_opener) -> None:
+        raise AssertionError("fetch_url must not mutate the global urllib opener")
+
+    monkeypatch.setattr(fetcher.urllib.request, "install_opener", fail_install_opener)
+    opener = install_fake_opener(
+        monkeypatch,
+        [
+            FakeResponse(
+                url="https://example.com",
+                status=200,
+                headers=[],
+            )
+        ],
+    )
+
+    result = fetcher.fetch_url("https://example.com")
+
+    assert result.status_code == 200
+    assert fetcher._NoRedirectHandler in opener.handlers
+
+
+def test_fetch_url_rejects_scheme_less_urls() -> None:
+    with pytest.raises(fetcher.FetchError, match="http:// or https://"):
+        fetcher.fetch_url("example.com")
+
+
+def test_fetch_url_rejects_unsupported_schemes() -> None:
+    with pytest.raises(fetcher.FetchError, match="Unsupported URL scheme 'ftp'"):
+        fetcher.fetch_url("ftp://example.com")
+
+
+def test_fetch_url_rejects_urls_without_hosts() -> None:
+    with pytest.raises(fetcher.FetchError, match="host"):
+        fetcher.fetch_url("https:///missing-host")
+
+
+def test_fetch_url_wraps_opener_value_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    opener = install_fake_opener(
+        monkeypatch,
+        [
+            ValueError("unknown url type: https"),
+        ],
+    )
+
+    with pytest.raises(fetcher.FetchError, match="unknown url type"):
+        fetcher.fetch_url("https://example.com")
+
+    assert len(opener.requests) == 1
+
+
+def test_fetch_url_wraps_request_value_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_opener(
+        monkeypatch,
+        [
+            FakeResponse(
+                url="https://example.com",
+                status=200,
+                headers=[],
+            )
+        ],
+    )
+
+    def fail_request(*_args, **_kwargs):
+        raise ValueError("invalid request")
+
+    monkeypatch.setattr(fetcher.urllib.request, "Request", fail_request)
+
+    with pytest.raises(fetcher.FetchError, match="invalid request"):
+        fetcher.fetch_url("https://example.com")
+
+
 def test_fetch_url_follows_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
-    responses: Iterator[object] = iter(
+    opener = install_fake_opener(
+        monkeypatch,
         [
             redirect_error("https://example.com", "/login", 301),
             FakeResponse(
@@ -74,22 +174,15 @@ def test_fetch_url_follows_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
                 status=200,
                 headers=[("Strict-Transport-Security", "max-age=31536000")],
             ),
-        ]
+        ],
     )
-    seen_urls: list[str] = []
-
-    def fake_urlopen(request, timeout: float):
-        seen_urls.append(request.full_url)
-        response = next(responses)
-        if isinstance(response, Exception):
-            raise response
-        return response
-
-    monkeypatch.setattr(fetcher.urllib.request, "urlopen", fake_urlopen)
 
     result = fetcher.fetch_url("https://example.com")
 
-    assert seen_urls == ["https://example.com", "https://example.com/login"]
+    assert [request.full_url for request in opener.requests] == [
+        "https://example.com",
+        "https://example.com/login",
+    ]
     assert result.final_url == "https://example.com/login"
     assert result.status_code == 200
 
@@ -97,42 +190,37 @@ def test_fetch_url_follows_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_fetch_url_no_follow_redirects_returns_redirect_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    call_count = 0
-
-    def fake_urlopen(request, timeout: float):
-        nonlocal call_count
-        call_count += 1
-        raise redirect_error("https://example.com", "https://example.com/next", 302)
-
-    monkeypatch.setattr(fetcher.urllib.request, "urlopen", fake_urlopen)
+    opener = install_fake_opener(
+        monkeypatch,
+        [
+            redirect_error("https://example.com", "https://example.com/next", 302),
+        ],
+    )
 
     result = fetcher.fetch_url("https://example.com", follow_redirects=False)
 
-    assert call_count == 1
+    assert len(opener.requests) == 1
     assert result.final_url == "https://example.com"
     assert result.status_code == 302
     assert ("Location", "https://example.com/next") in result.headers
 
 
 def test_fetch_url_raises_after_too_many_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
-    redirect_responses = iter(
-        [redirect_error(f"https://example.com/{index}", "/next", 302) for index in range(6)]
+    opener = install_fake_opener(
+        monkeypatch,
+        [redirect_error(f"https://example.com/{index}", "/next", 302) for index in range(6)],
     )
-
-    def fake_urlopen(request, timeout: float):
-        raise next(redirect_responses)
-
-    monkeypatch.setattr(fetcher.urllib.request, "urlopen", fake_urlopen)
 
     with pytest.raises(fetcher.FetchError, match="Too many redirects"):
         fetcher.fetch_url("https://example.com")
 
+    assert len(opener.requests) == 6
+
 
 def test_fetch_url_wraps_url_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_urlopen(request, timeout: float):
-        raise URLError("boom")
-
-    monkeypatch.setattr(fetcher.urllib.request, "urlopen", fake_urlopen)
+    opener = install_fake_opener(monkeypatch, [URLError("boom")])
 
     with pytest.raises(fetcher.FetchError, match="boom"):
         fetcher.fetch_url("https://example.com")
+
+    assert len(opener.requests) == 1
